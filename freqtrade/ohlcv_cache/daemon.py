@@ -1212,6 +1212,14 @@ class BotRegistry:
         entry = self._bots.get(bot_id) if bot_id else None
         return bool(entry.dry_run) if entry else False
 
+    def has_live_bot(self, exchange: str, trading_mode: str) -> bool:
+        """Whether a live bot is connected that keeps this market's cache warm.
+        A live bot that did not report its trading mode counts for all of them."""
+        return any(
+            not b.dry_run and b.exchange == exchange and b.trading_mode in ("", trading_mode)
+            for b in self._bots.values()
+        )
+
     def is_priority(self, conn_id: int) -> bool:
         """Whether the bot on this connection registered as a live priority bot."""
         bot_id = self._conn_to_bot.get(conn_id)
@@ -1412,6 +1420,7 @@ class Daemon:
         self._swr_enabled = bool(global_cfg.get("swr_enabled", True))
         self._swr_max_stale_candles = int(global_cfg.get("swr_max_stale_candles", 8))
         self._swr_dry_max_stale_candles = int(global_cfg.get("swr_dry_max_stale_candles", 20))
+        self._swr_dry_refresh_interval_s = float(global_cfg.get("swr_dry_refresh_interval_s", 60))
         self._swr_max_missing_tail_candles = int(global_cfg.get("swr_max_missing_tail_candles", 4))
         self._swr_min_stale_ms = int(global_cfg.get("swr_min_stale_ms", 60000))
         # Priority bots (``shared_ohlcv_cache.priority_bot``): see TokenBucket.PRIME.
@@ -2073,11 +2082,12 @@ class Daemon:
             )
 
         if _within_swr(serve_cap_ms):
-            # Only LIVE bots drive background refreshes: the dry bots (majority of
-            # the fleet) piggyback on the cache the live bots keep warm, so they
-            # stop consuming the scarce IP fetch budget entirely. Refreshes for
-            # pairs the fleet holds an OPEN POSITION on get HIGH priority so the
-            # limited budget keeps position-bearing series the freshest.
+            # While a live bot is connected, only LIVE bots drive background
+            # refreshes: the dry bots (majority of the fleet) piggyback on the cache
+            # the live bots keep warm, so they stop consuming the scarce IP fetch
+            # budget entirely (without one: see the elif below). Refreshes for pairs
+            # the fleet holds an OPEN POSITION on get HIGH priority so the limited
+            # budget keeps position-bearing series the freshest.
             if not is_dry:
                 # Builder-dex (HIP-3) pairs are niche: each is the sole concern of
                 # one dedicated live bot, they are few, and only live bots drive
@@ -2109,6 +2119,24 @@ class Daemon:
                     tf_ms,
                     refresh_prio,
                 )
+            elif not self.registry.has_live_bot(exchange, trading_mode):
+                # Nobody keeps this cache warm: the dry bot drives the refresh itself,
+                # always LOW and throttled per series.
+                now_mono = time.monotonic()
+                if now_mono - series.last_dry_refresh >= self._swr_dry_refresh_interval_s:
+                    series.last_dry_refresh = now_mono
+                    self._schedule_swr_refresh(
+                        series,
+                        exchange,
+                        trading_mode,
+                        pair,
+                        timeframe,
+                        candle_type,
+                        gaps,
+                        ex_cfg,
+                        tf_ms,
+                        TokenBucket.LOW,
+                    )
             series.hits += 1
             self.stats.cache_swr += 1
             return self._ok(req["req_id"], series, start_ms, end_ms, t0, served_from="stale")

@@ -103,13 +103,13 @@ def test_first_request_after_disk_load_fills_the_gap(tmp_path, bot, behind):
 
 
 def test_series_not_loaded_from_disk_keeps_stale_while_revalidate(tmp_path):
-    for bot, refreshes in (("dry", 0), ("live", 1)):
+    for bot in ("dry", "live"):
         d, series, fetcher = _wire(Daemon(str(tmp_path / "t.sock"), {}), bot)
         series.merge(_rows(behind=1))
         assert not series.needs_sync_refresh
         assert _fetch(d)["served_from"] == "stale"
         assert not fetcher.calls
-        assert len(d.background) == refreshes
+        assert len(d.background) == 1
 
 
 def test_stale_serving_resumes_after_the_refresh(tmp_path, monkeypatch):
