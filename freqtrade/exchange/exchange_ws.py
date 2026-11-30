@@ -17,6 +17,14 @@ from freqtrade.util import dt_ts, format_ms_time, format_ms_time_det
 
 logger = logging.getLogger(__name__)
 
+# How long past one timeframe a watched pair may go without being requested.
+# Must exceed the largest wake-up offset after a candle close (Worker candle jitter:
+# up to 126s for a dry-run bot). A cycle running across the boundary requests its
+# candles at once, the next one only after the offset: the gap between two requests is
+# then timeframe + offset. With a shorter grace the pair is dropped and its history
+# lost, which causes another late cycle, and so on every second candle.
+WATCH_EXPIRY_GRACE_S = 180
+
 
 class ExchangeWS:
     def __init__(self, config: Config, ccxt_object: ccxt.Exchange) -> None:
@@ -134,7 +142,7 @@ class ExchangeWS:
     def cleanup_expired(self) -> None:
         """
         Remove pairs from watchlist if they've not been requested within
-        the last timeframe (+ offset)
+        the last timeframe (+ WATCH_EXPIRY_GRACE_S)
         """
         changed = False
         with self._state_lock:
@@ -142,7 +150,8 @@ class ExchangeWS:
                 _, timeframe, _ = p
                 timeframe_s = timeframe_to_seconds(timeframe)
                 last_refresh = self._klines_last_request.get(p, 0)
-                if last_refresh > 0 and (dt_ts() - last_refresh) > ((timeframe_s + 20) * 1000):
+                max_age_ms = (timeframe_s + WATCH_EXPIRY_GRACE_S) * 1000
+                if last_refresh > 0 and (dt_ts() - last_refresh) > max_age_ms:
                     logger.info(f"Removing {p} from websocket watchlist.")
                     self._klines_watching.discard(p)
                     # Pop history to avoid getting stale data
