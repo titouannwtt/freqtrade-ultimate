@@ -198,6 +198,7 @@ class FeatherPersistence:
             partial_ts={int(t) for t in meta.get("partial_ts", [])},
             partial_scanned=bool(meta.get("partial_scanned", False)),
         )
+        series.needs_sync_refresh = True  # the daemon was down: age unknown
         series.dirty = n_bad > 0  # rewrite the file without the polluted rows
         return series
 

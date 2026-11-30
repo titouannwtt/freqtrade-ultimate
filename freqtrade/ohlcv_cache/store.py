@@ -62,6 +62,10 @@ class CandleSeries:
     # its finer series (frozen.detect_frozen, once, on first access). New series are
     # tracked from their first merge.
     partial_scanned: bool = True
+    # Loaded from disk and not refreshed by a live request since. Such a series is
+    # never served stale: a dry-run bot triggers no background refresh, so without a
+    # live bot to keep the cache warm it would stay behind. Never persisted.
+    needs_sync_refresh: bool = False
 
     @property
     def range_start_ms(self) -> int | None:

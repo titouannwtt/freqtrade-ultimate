@@ -2059,6 +2059,8 @@ class Daemon:
             return bool(
                 is_live
                 and self._swr_enabled
+                # Loaded from disk: fill the downtime gap before serving stale again.
+                and not series.needs_sync_refresh
                 and had_any_cache
                 and series.range_start_ms is not None
                 and series.range_start_ms <= start_ms
@@ -2166,6 +2168,7 @@ class Daemon:
 
         if is_live and errors == 0:
             series.last_live_refresh_wall_ms = int(time.time() * 1000)
+            series.needs_sync_refresh = False
 
         served_from: str
         if had_any_cache and errors == 0:
