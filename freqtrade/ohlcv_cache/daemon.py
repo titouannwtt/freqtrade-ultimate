@@ -264,6 +264,17 @@ class TokenBucket:
         self._last_refill = now
         self.tokens = min(self.burst, self.tokens + elapsed * self._effective_rate())
 
+    @property
+    def tokens_available(self) -> float:
+        """Tokens available right now, for display only.
+
+        `tokens` is only refilled when a request is granted, so on an idle bucket it
+        stays at the level left by the last burst. Read-only on purpose: polling the
+        status must not touch the limiter.
+        """
+        elapsed = time.monotonic() - self._last_refill
+        return min(self.burst, self.tokens + elapsed * self._effective_rate())
+
     def _record_weight(self, cost: float) -> None:
         """Track weight consumed in a 60s sliding window."""
         now = time.monotonic()
@@ -1675,7 +1686,7 @@ class Daemon:
                 if not waiter[4].done():
                     q_live[prio_name] += 1
             budget_entry: dict[str, Any] = {
-                "tokens_available": round(bucket.tokens, 2),
+                "tokens_available": round(bucket.tokens_available, 2),
                 "tokens_max": bucket.burst,
                 "refill_rate": round(bucket.rate_per_s, 2),
                 "weight_mode": bucket.weight_mode,
@@ -3366,7 +3377,7 @@ class Daemon:
         budget_stats: dict[str, dict] = {}
         for exchange, bucket in self.budgets.items():
             entry: dict[str, Any] = {
-                "tokens_available": round(bucket.tokens, 1),
+                "tokens_available": round(bucket.tokens_available, 1),
                 "tokens_max": bucket.burst,
                 "weight_mode": bucket.weight_mode,
                 "backoff_active": bucket.backoff_active,
@@ -3769,7 +3780,7 @@ class Daemon:
                 f"/{bucket.prime_demotions}dem"
             )
             budget_lines.append(
-                f"{exchange}: tokens={bucket.tokens:.1f}/{bucket.burst} "
+                f"{exchange}: tokens={bucket.tokens_available:.1f}/{bucket.burst} "
                 f"backoff={'ACTIVE' if bucket.backoff_active else 'off'} "
                 f"queue={q_total} queued_bo={bucket.queued_during_backoff} "
                 f"429s={bucket.backoff_count} "
