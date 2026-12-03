@@ -306,6 +306,30 @@ class ExchangeWS:
         asyncio.run_coroutine_threadsafe(self._schedule_while_true(), loop=self._loop)
         self.cleanup_expired()
 
+    def keep_watching(self, pairs: list[PairWithTimeframe]) -> None:
+        """
+        Keep pair/timeframe combinations subscribed between two of their refreshes.
+
+        schedule_ohlcv() only runs when a series is due for download. A series that is
+        not due (restored from the klines cache at startup, or a 1h/4h/1d informative
+        between its closes) would otherwise only get its subscription at its next close,
+        or after a reset_connections() that stopped every watch task. The websocket
+        buffer is then still empty, so that close is fetched over REST for every pair at
+        once: one rate-limited burst per timeframe after each restart or reset.
+        """
+        if not pairs or not self._wait_for_loop():
+            return
+        now = dt_ts()
+        start_tasks = False
+        with self._state_lock:
+            for p in pairs:
+                self._klines_last_request[p] = now
+                self._klines_watching.add(p)
+                if p not in self._klines_scheduled:
+                    start_tasks = True
+        if start_tasks:
+            asyncio.run_coroutine_threadsafe(self._schedule_while_true(), loop=self._loop)
+
     async def get_ohlcv(
         self,
         pair: str,

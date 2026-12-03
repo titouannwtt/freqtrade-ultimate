@@ -3147,6 +3147,17 @@ class Exchange:
                 )
                 cached_pairs.append((pair, timeframe, candle_type))
 
+        if cache and cached_pairs and self._exchange_ws:
+            # Subscribe series that are not due yet, so their next close comes from the
+            # websocket instead of a REST burst (see ExchangeWS.keep_watching).
+            self._exchange_ws.keep_watching(
+                [
+                    p
+                    for p in cached_pairs
+                    if self._can_use_websocket(self._exchange_ws, p[0], p[1], p[2])
+                ]
+            )
+
         return input_coroutines, cached_pairs
 
     def _process_ohlcv_df(
