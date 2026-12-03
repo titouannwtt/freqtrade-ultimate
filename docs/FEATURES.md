@@ -64,6 +64,8 @@ what `freqtrade-ultimate` adds over `freqtrade/freqtrade`.
 - [11. WebSocket Resilience](#11-websocket-resilience)
   - [11.1 Staggered Subscription](#111-staggered-subscription)
   - [11.2 Retry with Exponential Backoff](#112-retry-with-exponential-backoff)
+  - [11.3 Watch Expiry Grace](#113-watch-expiry-grace)
+  - [11.4 Keep Watching Series That Are Not Due](#114-keep-watching-series-that-are-not-due)
 - [12. Documentation and AI Co-Pilot Context](#12-documentation-and-ai-co-pilot-context)
   - [12.1 `CLAUDE.md`](#121-claudemd)
   - [12.2 `.claude-tips/` (199 trading rules)](#122-claude-tips-199-trading-rules)
@@ -233,6 +235,28 @@ curl -s http://127.0.0.1:8080/api/v1/cache_status | jq
 approximately **75%** because each candle / ticker / position request is served once instead
 of N times. Daemon-side coalescing further removes duplicate in-flight requests during
 candle-boundary thundering herds.
+
+**Freshness after a daemon restart and without a live bot.** Two rules keep the
+stale-while-revalidate (SWR) path from serving outdated candles indefinitely:
+
+- **Series loaded from disk are refreshed before being served stale.** A series read back
+  from its Feather file after a daemon restart carries `needs_sync_refresh` (in memory only,
+  never persisted). SWR is disabled for it until the first live request filled without
+  error; on failure the flag stays set and the next request retries. This applies to
+  **every bot, live included**: the first cycle after a *daemon* restart fills each reloaded
+  series synchronously instead of serving it stale, so it can be slower than usual, and it
+  stays synchronous for as long as fetches fail (e.g. during a 429 backoff). Bot restarts and
+  normal operation are unaffected.
+- **Dry-run bots refresh the cache when no live bot does.** While a live bot is connected
+  for the same exchange and trading mode, dry-run bots never trigger background refreshes.
+  Without one, they now trigger them themselves, always at `LOW` priority and at most once
+  per series every `swr_dry_refresh_interval_s` seconds (daemon default `60`, in
+  `freqtrade/ohlcv_cache/defaults.py`). The throttle matters: a bot re-requests a late
+  series every cycle, and an illiquid pair can go minutes without a new candle.
+
+Status endpoints and the `STATS` log line report `tokens_available` computed at read time,
+so an idle budget no longer shows the level left by its last burst. The limiter itself is
+not touched by the read.
 
 **Limitations.**
 
@@ -1100,6 +1124,28 @@ will silently drop.
 backoff up to **30 s**). Upstream gave up on the first `ccxt.BaseError`, which made the
 WebSocket unreliable on Hyperliquid. `ExchangeClosedByUser` is distinguished from
 `BaseError` so that a clean shutdown does not trigger retries.
+
+### 11.3 Watch Expiry Grace
+
+`cleanup_expired()` drops a pair from the watchlist (and its candle history) when it has not
+been requested for one timeframe plus a grace period. Upstream uses 20 s; the fork uses
+**180 s** (`WATCH_EXPIRY_GRACE_S`). The candle-boundary jitter in `worker.py` wakes dry-run
+bots up to 126 s after a candle close (5 s + up to 120 s spread + 1 s offset). When a
+cycle runs across the close, the gap between two requests becomes timeframe + offset
+(376 s observed on 5m against a 320 s limit). With the short grace the pair lost its history,
+which caused another late cycle, every second candle.
+
+### 11.4 Keep Watching Series That Are Not Due
+
+`schedule_ohlcv()` only subscribes a series when it is due for download. After a restart the
+klines cache ([section 7.2](#72-klines-cache-persistence)) marks 1h/4h/1d series as fresh, so
+they were only subscribed at their next close. The WebSocket buffer was then empty and that
+close was fetched over REST for every pair at once (about 38 rate-limited calls, 36 to 150 s
+cycles per timeframe). The same happened after `reset_connections()`, which stops every watch
+task. `ExchangeWS.keep_watching()`, called from `Exchange._build_ohlcv_dl_jobs()` for series
+served from the cache and eligible for the WebSocket, keeps them subscribed between their
+refreshes. Funding-rate series are excluded. Trade-off: more simultaneous WebSocket
+subscriptions (all informative timeframes stay subscribed).
 
 ---
 
