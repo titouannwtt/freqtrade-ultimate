@@ -17,6 +17,14 @@ from freqtrade.util import dt_ts, format_ms_time, format_ms_time_det
 
 logger = logging.getLogger(__name__)
 
+# How long past one timeframe a watched pair may go without being requested.
+# Must exceed the largest wake-up offset after a candle close (Worker candle jitter:
+# up to 126s for a dry-run bot). A cycle running across the boundary requests its
+# candles at once, the next one only after the offset: the gap between two requests is
+# then timeframe + offset. With a shorter grace the pair is dropped and its history
+# lost, which causes another late cycle, and so on every second candle.
+WATCH_EXPIRY_GRACE_S = 180
+
 
 class ExchangeWS:
     def __init__(self, config: Config, ccxt_object: ccxt.Exchange) -> None:
@@ -134,7 +142,7 @@ class ExchangeWS:
     def cleanup_expired(self) -> None:
         """
         Remove pairs from watchlist if they've not been requested within
-        the last timeframe (+ offset)
+        the last timeframe (+ WATCH_EXPIRY_GRACE_S)
         """
         changed = False
         with self._state_lock:
@@ -142,7 +150,8 @@ class ExchangeWS:
                 _, timeframe, _ = p
                 timeframe_s = timeframe_to_seconds(timeframe)
                 last_refresh = self._klines_last_request.get(p, 0)
-                if last_refresh > 0 and (dt_ts() - last_refresh) > ((timeframe_s + 20) * 1000):
+                max_age_ms = (timeframe_s + WATCH_EXPIRY_GRACE_S) * 1000
+                if last_refresh > 0 and (dt_ts() - last_refresh) > max_age_ms:
                     logger.info(f"Removing {p} from websocket watchlist.")
                     self._klines_watching.discard(p)
                     # Pop history to avoid getting stale data
@@ -296,6 +305,30 @@ class ExchangeWS:
         # asyncio.run_coroutine_threadsafe(self.schedule_schedule(), loop=self._loop)
         asyncio.run_coroutine_threadsafe(self._schedule_while_true(), loop=self._loop)
         self.cleanup_expired()
+
+    def keep_watching(self, pairs: list[PairWithTimeframe]) -> None:
+        """
+        Keep pair/timeframe combinations subscribed between two of their refreshes.
+
+        schedule_ohlcv() only runs when a series is due for download. A series that is
+        not due (restored from the klines cache at startup, or a 1h/4h/1d informative
+        between its closes) would otherwise only get its subscription at its next close,
+        or after a reset_connections() that stopped every watch task. The websocket
+        buffer is then still empty, so that close is fetched over REST for every pair at
+        once: one rate-limited burst per timeframe after each restart or reset.
+        """
+        if not pairs or not self._wait_for_loop():
+            return
+        now = dt_ts()
+        start_tasks = False
+        with self._state_lock:
+            for p in pairs:
+                self._klines_last_request[p] = now
+                self._klines_watching.add(p)
+                if p not in self._klines_scheduled:
+                    start_tasks = True
+        if start_tasks:
+            asyncio.run_coroutine_threadsafe(self._schedule_while_true(), loop=self._loop)
 
     async def get_ohlcv(
         self,

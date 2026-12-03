@@ -264,6 +264,17 @@ class TokenBucket:
         self._last_refill = now
         self.tokens = min(self.burst, self.tokens + elapsed * self._effective_rate())
 
+    @property
+    def tokens_available(self) -> float:
+        """Tokens available right now, for display only.
+
+        `tokens` is only refilled when a request is granted, so on an idle bucket it
+        stays at the level left by the last burst. Read-only on purpose: polling the
+        status must not touch the limiter.
+        """
+        elapsed = time.monotonic() - self._last_refill
+        return min(self.burst, self.tokens + elapsed * self._effective_rate())
+
     def _record_weight(self, cost: float) -> None:
         """Track weight consumed in a 60s sliding window."""
         now = time.monotonic()
@@ -1212,6 +1223,14 @@ class BotRegistry:
         entry = self._bots.get(bot_id) if bot_id else None
         return bool(entry.dry_run) if entry else False
 
+    def has_live_bot(self, exchange: str, trading_mode: str) -> bool:
+        """Whether a live bot is connected that keeps this market's cache warm.
+        A live bot that did not report its trading mode counts for all of them."""
+        return any(
+            not b.dry_run and b.exchange == exchange and b.trading_mode in ("", trading_mode)
+            for b in self._bots.values()
+        )
+
     def is_priority(self, conn_id: int) -> bool:
         """Whether the bot on this connection registered as a live priority bot."""
         bot_id = self._conn_to_bot.get(conn_id)
@@ -1412,6 +1431,7 @@ class Daemon:
         self._swr_enabled = bool(global_cfg.get("swr_enabled", True))
         self._swr_max_stale_candles = int(global_cfg.get("swr_max_stale_candles", 8))
         self._swr_dry_max_stale_candles = int(global_cfg.get("swr_dry_max_stale_candles", 20))
+        self._swr_dry_refresh_interval_s = float(global_cfg.get("swr_dry_refresh_interval_s", 60))
         self._swr_max_missing_tail_candles = int(global_cfg.get("swr_max_missing_tail_candles", 4))
         self._swr_min_stale_ms = int(global_cfg.get("swr_min_stale_ms", 60000))
         # Priority bots (``shared_ohlcv_cache.priority_bot``): see TokenBucket.PRIME.
@@ -1666,7 +1686,7 @@ class Daemon:
                 if not waiter[4].done():
                     q_live[prio_name] += 1
             budget_entry: dict[str, Any] = {
-                "tokens_available": round(bucket.tokens, 2),
+                "tokens_available": round(bucket.tokens_available, 2),
                 "tokens_max": bucket.burst,
                 "refill_rate": round(bucket.rate_per_s, 2),
                 "weight_mode": bucket.weight_mode,
@@ -2059,6 +2079,8 @@ class Daemon:
             return bool(
                 is_live
                 and self._swr_enabled
+                # Loaded from disk: fill the downtime gap before serving stale again.
+                and not series.needs_sync_refresh
                 and had_any_cache
                 and series.range_start_ms is not None
                 and series.range_start_ms <= start_ms
@@ -2071,11 +2093,12 @@ class Daemon:
             )
 
         if _within_swr(serve_cap_ms):
-            # Only LIVE bots drive background refreshes: the dry bots (majority of
-            # the fleet) piggyback on the cache the live bots keep warm, so they
-            # stop consuming the scarce IP fetch budget entirely. Refreshes for
-            # pairs the fleet holds an OPEN POSITION on get HIGH priority so the
-            # limited budget keeps position-bearing series the freshest.
+            # While a live bot is connected, only LIVE bots drive background
+            # refreshes: the dry bots (majority of the fleet) piggyback on the cache
+            # the live bots keep warm, so they stop consuming the scarce IP fetch
+            # budget entirely (without one: see the elif below). Refreshes for pairs
+            # the fleet holds an OPEN POSITION on get HIGH priority so the limited
+            # budget keeps position-bearing series the freshest.
             if not is_dry:
                 # Builder-dex (HIP-3) pairs are niche: each is the sole concern of
                 # one dedicated live bot, they are few, and only live bots drive
@@ -2107,6 +2130,24 @@ class Daemon:
                     tf_ms,
                     refresh_prio,
                 )
+            elif not self.registry.has_live_bot(exchange, trading_mode):
+                # Nobody keeps this cache warm: the dry bot drives the refresh itself,
+                # always LOW and throttled per series.
+                now_mono = time.monotonic()
+                if now_mono - series.last_dry_refresh >= self._swr_dry_refresh_interval_s:
+                    series.last_dry_refresh = now_mono
+                    self._schedule_swr_refresh(
+                        series,
+                        exchange,
+                        trading_mode,
+                        pair,
+                        timeframe,
+                        candle_type,
+                        gaps,
+                        ex_cfg,
+                        tf_ms,
+                        TokenBucket.LOW,
+                    )
             series.hits += 1
             self.stats.cache_swr += 1
             return self._ok(req["req_id"], series, start_ms, end_ms, t0, served_from="stale")
@@ -2166,6 +2207,7 @@ class Daemon:
 
         if is_live and errors == 0:
             series.last_live_refresh_wall_ms = int(time.time() * 1000)
+            series.needs_sync_refresh = False
 
         served_from: str
         if had_any_cache and errors == 0:
@@ -3335,7 +3377,7 @@ class Daemon:
         budget_stats: dict[str, dict] = {}
         for exchange, bucket in self.budgets.items():
             entry: dict[str, Any] = {
-                "tokens_available": round(bucket.tokens, 1),
+                "tokens_available": round(bucket.tokens_available, 1),
                 "tokens_max": bucket.burst,
                 "weight_mode": bucket.weight_mode,
                 "backoff_active": bucket.backoff_active,
@@ -3738,7 +3780,7 @@ class Daemon:
                 f"/{bucket.prime_demotions}dem"
             )
             budget_lines.append(
-                f"{exchange}: tokens={bucket.tokens:.1f}/{bucket.burst} "
+                f"{exchange}: tokens={bucket.tokens_available:.1f}/{bucket.burst} "
                 f"backoff={'ACTIVE' if bucket.backoff_active else 'off'} "
                 f"queue={q_total} queued_bo={bucket.queued_during_backoff} "
                 f"429s={bucket.backoff_count} "
